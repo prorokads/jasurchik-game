@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#192a20">
   <meta name="referrer" content="no-referrer">
   <title>Вырасти своего Джасурчика</title>
+  <script async src="https://telegram.org/js/telegram-web-app.js?65"></script>
   <style>
 @font-face {
   font-family: Inter;
@@ -40,7 +41,7 @@ body { min-width: 280px; margin: 0; }
 button, input { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
-button:focus-visible, input:focus-visible {
+button:focus-visible, input:focus-visible, #enter-browser:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
 }
@@ -161,6 +162,7 @@ strong { font-weight: 550; }
   text-align: center;
 }
 .button.primary { background: var(--primary); color: var(--on-primary); }
+#enter-browser { text-decoration: none; }
 .button.secondary { background: transparent; border-color: var(--border); }
 .button:disabled, .button.primary:disabled { color: var(--muted); background: #2a382f; }
 .button:hover:not(:disabled), .tool:hover:not(:disabled), .tabs button:hover { filter: brightness(1.12); }
@@ -280,6 +282,16 @@ const actions = [...document.querySelectorAll("[data-action]")];
 const navButtons = [...document.querySelectorAll(".tabs [data-route]")];
 const input = el("pet-name");
 const markerKey = "jasurchik.demo.active";
+const browserLoginParam = "telegram-login";
+const entryUrl = new URL(location.href);
+const browserLoginRequested = entryUrl.searchParams.get(browserLoginParam) === "desktop";
+if (browserLoginRequested) {
+  entryUrl.searchParams.delete(browserLoginParam);
+  history.replaceState(history.state, "", entryUrl);
+  sessionStorage.removeItem(markerKey);
+}
+const telegramLaunch = new URLSearchParams(location.hash.slice(1));
+const desktopTelegramPlatforms = new Set(["tdesktop", "macos", "unigram", "web", "weba", "webk"]);
 const formatClock = new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit" });
 const cfg = window.petConfig;
 const cloud = cfg?.url?.startsWith("https://") && cfg.publishableKey?.startsWith("sb_publishable_")
@@ -529,11 +541,23 @@ function validateForm() {
 }
 
 function configureIntro() {
-  el("enter").hidden = !cloud;
+  const webApp = window.Telegram?.WebApp;
+  const platform = telegramLaunch.get("tgWebAppPlatform") || webApp?.platform;
+  const isMiniApp = telegramLaunch.has("tgWebAppVersion") || Boolean(webApp?.initData);
+  const useBrowser = Boolean(cloud && !browserLoginRequested && isMiniApp && desktopTelegramPlatforms.has(platform));
+  const browserLink = el("enter-browser");
+  browserLink.hidden = !useBrowser;
+  el("enter").hidden = !cloud || useBrowser;
   el("enter-demo").classList.toggle("primary", !cloud);
   el("enter-demo").classList.toggle("secondary", !!cloud);
-  el("intro-note").textContent = cloud ? "Прогресс привязан к аккаунту Telegram. Демо сохраняется в этом браузере." :
-    "В демо прогресс сохраняется в этом браузере.";
+  if (useBrowser) {
+    const url = new URL(location.pathname, location.origin);
+    url.searchParams.set(browserLoginParam, "desktop");
+    browserLink.href = url.href;
+    el("intro-note").textContent = "Вход и игра продолжатся в обычном браузере.";
+  } else if (cloud) {
+    el("intro-note").textContent = "Прогресс привязан к аккаунту Telegram. Демо сохраняется в этом браузере.";
+  }
 }
 
 function reset() {
@@ -680,8 +704,9 @@ input.addEventListener("input", () => {
 });
 el("adoption-form").addEventListener("submit", adopt);
 el("enter-demo").addEventListener("click", () => start("demo"));
-el("enter").addEventListener("click", async () => {
+async function signInWithTelegram() {
   const button = el("enter");
+  if (!cloud || button.disabled) return;
   button.disabled = true;
   try {
     const { error } = await cloud.auth.signInWithOAuth({
@@ -692,6 +717,17 @@ el("enter").addEventListener("click", async () => {
     showMessage("intro-feedback", "Не удалось начать вход через Telegram. Попробуй ещё раз.");
   } finally {
     button.disabled = false;
+  }
+}
+el("enter").addEventListener("click", signInWithTelegram);
+el("enter-browser").addEventListener("click", event => {
+  const webApp = window.Telegram?.WebApp;
+  if (typeof webApp?.openLink !== "function") return;
+  try {
+    webApp.openLink(event.currentTarget.href);
+    event.preventDefault();
+  } catch {
+    // Let the link open normally if Telegram cannot handle it.
   }
 });
 el("leave").addEventListener("click", leave);
@@ -726,6 +762,9 @@ if (cloud) {
       if (state.identity !== identity) setTimeout(() => start("cloud", identity), 0);
     } else if (event === "INITIAL_SESSION" || event === "SIGNED_OUT") {
       reset();
+      if (event === "INITIAL_SESSION" && browserLoginRequested) {
+        setTimeout(() => { if (!state.mode) void signInWithTelegram(); }, 0);
+      }
     }
   });
 }
@@ -754,6 +793,9 @@ if (cloud) {
       <button type="button" class="button primary" id="enter" hidden>
         <svg class="icon" aria-hidden="true"><use href="#icon-telegram"/></svg>Войти через Telegram
       </button>
+      <a class="button primary" id="enter-browser" target="_blank" rel="noopener noreferrer" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#icon-telegram"/></svg>Войти в браузере
+      </a>
       <button type="button" class="button primary" id="enter-demo">Начать демо</button>
       <p class="footnote" id="intro-note">В демо прогресс сохраняется в этом браузере.</p>
       <p class="feedback warning" id="intro-feedback" role="status" hidden></p>
