@@ -303,7 +303,10 @@ const message = {
   bad_species: "Не удалось поселить Джасурчика. Проверь, что база настроена по инструкции.",
   choose_first: "Сначала посели Джасурчика.",
   telegram_auth_invalid: "Открой игру кнопкой «Джасурчик» в чате бота.",
-  telegram_auth_expired: "Сессия истекла. Закрой игру и открой её снова из чата бота."
+  telegram_auth_expired: "Сессия истекла. Закрой игру и открой её снова из чата бота.",
+  legacy_session_required: "Старая сессия недоступна. Для переноса нужна сессия, в которой был создан питомец.",
+  legacy_save_missing: "В старой сессии не найден питомец.",
+  legacy_save_conflict: "Сохранение уже связано с другим аккаунтом или в этой комнате есть питомец."
 };
 
 function explain(error) {
@@ -551,6 +554,7 @@ function validateForm() {
   let valid;
   try { cleanName(input.value); valid = true; } catch { valid = false; }
   el("adopt").disabled = state.busy || !valid;
+  el("link-legacy").disabled = state.busy;
 }
 
 function configureIntro() {
@@ -570,6 +574,7 @@ function reset() {
   state.epoch++;
   Object.assign(state, { mode: null, route: "home", pet: null, busy: false, identity: null, reaction: null, warning: null, retryAt: 0 });
   input.value = "";
+  el("link-legacy").hidden = true;
   showMessage("intro-feedback", "");
   showMessage("adoption-feedback", "");
   showPage("intro");
@@ -593,7 +598,14 @@ async function refresh(opening = false) {
     } else if (previous?.rev !== pet?.rev) {
       state.reaction = null;
     }
-    if (!pet) showPage("adoption");
+    if (!pet) {
+      showPage("adoption");
+      if (state.mode === "telegram") {
+        void cloud.auth.getSession().then(({ data }) => {
+          if (epoch === state.epoch && !state.pet) el("link-legacy").hidden = !data.session;
+        }).catch(() => {});
+      }
+    }
   } catch (error) {
     if (epoch !== state.epoch) return;
     if (error?.message === "telegram_auth_invalid" || error?.message === "telegram_auth_expired") {
@@ -640,6 +652,29 @@ async function adopt(event) {
   showMessage("adoption-feedback", "");
   try {
     const pet = await stores[state.mode].adopt(name);
+    if (epoch === state.epoch) state.pet = pet;
+  } catch (error) {
+    if (epoch === state.epoch) showMessage("adoption-feedback", explain(error));
+  } finally {
+    if (epoch === state.epoch) {
+      state.busy = false;
+      if (state.pet) renderPet();
+      else validateForm();
+    }
+  }
+}
+
+async function linkLegacySave() {
+  if (state.busy || state.mode !== "telegram" || state.pet) return;
+  const epoch = state.epoch;
+  state.busy = true;
+  validateForm();
+  showMessage("adoption-feedback", "");
+  try {
+    const { data } = await cloud.auth.getSession();
+    const legacyAccessToken = data.session?.access_token;
+    if (!legacyAccessToken) throw new Error("legacy_session_required");
+    const pet = await telegramGame("link", { legacyAccessToken });
     if (epoch === state.epoch) state.pet = pet;
   } catch (error) {
     if (epoch === state.epoch) showMessage("adoption-feedback", explain(error));
@@ -713,6 +748,7 @@ input.addEventListener("input", () => {
   validateForm();
 });
 el("adoption-form").addEventListener("submit", adopt);
+el("link-legacy").addEventListener("click", linkLegacySave);
 el("enter-demo").addEventListener("click", () => start("demo"));
 el("enter").addEventListener("click", () => start("telegram"));
 el("leave").addEventListener("click", leave);
@@ -821,6 +857,7 @@ if (cloud && !insideTelegram) {
           <p class="hint" id="name-help">От 1 до 32 символов.</p>
         </div>
         <button class="button primary" id="adopt" type="submit" disabled>Поселить Джасурчика</button>
+        <button class="button secondary" id="link-legacy" type="button" hidden>Перенести прежнее сохранение</button>
         <p class="feedback warning" id="adoption-feedback" role="status" hidden></p>
       </form>
     </section>
