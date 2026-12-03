@@ -1,0 +1,5 @@
+project_id = "jasurchik"
+
+[functions.telegram-game]
+# Authentication is verified from Telegram's signed Mini App data in the handler.
+verify_jwt = false
