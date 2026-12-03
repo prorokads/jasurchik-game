@@ -285,6 +285,8 @@ const markerKey = "jasurchik.demo.active";
 const telegramLaunch = new URLSearchParams(location.hash.slice(1));
 const telegramInitData = () => window.Telegram?.WebApp?.initData || telegramLaunch.get("tgWebAppData");
 const insideTelegram = Boolean(telegramLaunch.has("tgWebAppVersion") || telegramInitData());
+const loginQuery = new URLSearchParams(location.search);
+const returningFromLogin = loginQuery.has("code") || loginQuery.has("error") || telegramLaunch.has("error");
 const formatClock = new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit" });
 const cfg = window.petConfig;
 const cloud = cfg?.url?.startsWith("https://") && cfg.publishableKey?.startsWith("sb_publishable_")
@@ -304,9 +306,8 @@ const message = {
   choose_first: "Сначала посели Джасурчика.",
   telegram_auth_invalid: "Открой игру кнопкой «Джасурчик» в чате бота.",
   telegram_auth_expired: "Сессия истекла. Закрой игру и открой её снова из чата бота.",
-  legacy_session_required: "Старая сессия недоступна. Для переноса нужна сессия, в которой был создан питомец.",
-  legacy_save_missing: "В старой сессии не найден питомец.",
-  legacy_save_conflict: "Сохранение уже связано с другим аккаунтом или в этой комнате есть питомец."
+  telegram_reauth_required: "Войди через Telegram ещё раз, чтобы открыть общее сохранение.",
+  telegram_identity_conflict: "Не удалось связать сохранение с этим аккаунтом Telegram."
 };
 
 function explain(error) {
@@ -554,18 +555,19 @@ function validateForm() {
   let valid;
   try { cleanName(input.value); valid = true; } catch { valid = false; }
   el("adopt").disabled = state.busy || !valid;
-  el("link-legacy").disabled = state.busy;
 }
 
 function configureIntro() {
-  const canEnter = Boolean(cloud && insideTelegram && telegramInitData());
+  const canEnter = Boolean(cloud && (!insideTelegram || telegramInitData()));
   el("enter").hidden = !canEnter;
-  el("open-telegram").hidden = !cloud || canEnter;
+  el("open-telegram").hidden = !cloud || (insideTelegram && canEnter);
+  el("open-telegram").classList.toggle("primary", !canEnter);
+  el("open-telegram").classList.toggle("secondary", canEnter);
   el("enter-demo").classList.toggle("primary", !cloud);
   el("enter-demo").classList.toggle("secondary", !!cloud);
   if (cloud) {
     el("intro-note").textContent = canEnter
-      ? "Прогресс сохраняется в твоём аккаунте Telegram."
+      ? "Через один аккаунт Telegram ты продолжишь ту же игру в боте и в браузере."
       : "В чате бота нажми «Джасурчик», чтобы играть с сохранением прогресса.";
   }
 }
@@ -574,7 +576,6 @@ function reset() {
   state.epoch++;
   Object.assign(state, { mode: null, route: "home", pet: null, busy: false, identity: null, reaction: null, warning: null, retryAt: 0 });
   input.value = "";
-  el("link-legacy").hidden = true;
   showMessage("intro-feedback", "");
   showMessage("adoption-feedback", "");
   showPage("intro");
@@ -598,17 +599,10 @@ async function refresh(opening = false) {
     } else if (previous?.rev !== pet?.rev) {
       state.reaction = null;
     }
-    if (!pet) {
-      showPage("adoption");
-      if (state.mode === "telegram") {
-        void cloud.auth.getSession().then(({ data }) => {
-          if (epoch === state.epoch && !state.pet) el("link-legacy").hidden = !data.session;
-        }).catch(() => {});
-      }
-    }
+    if (!pet) showPage("adoption");
   } catch (error) {
     if (epoch !== state.epoch) return;
-    if (error?.message === "telegram_auth_invalid" || error?.message === "telegram_auth_expired") {
+    if (["telegram_auth_invalid", "telegram_auth_expired", "telegram_reauth_required", "telegram_identity_conflict"].includes(error?.message)) {
       state.pet = null;
       el("problem-message").textContent = explain(error);
       showPage("problem");
@@ -664,26 +658,24 @@ async function adopt(event) {
   }
 }
 
-async function linkLegacySave() {
-  if (state.busy || state.mode !== "telegram" || state.pet) return;
-  const epoch = state.epoch;
-  state.busy = true;
-  validateForm();
-  showMessage("adoption-feedback", "");
+async function enterGame() {
+  if (!cloud) return;
+  if (insideTelegram) {
+    start("telegram");
+    return;
+  }
+  const button = el("enter");
+  button.disabled = true;
+  showMessage("intro-feedback", "");
   try {
-    const { data } = await cloud.auth.getSession();
-    const legacyAccessToken = data.session?.access_token;
-    if (!legacyAccessToken) throw new Error("legacy_session_required");
-    const pet = await telegramGame("link", { legacyAccessToken });
-    if (epoch === state.epoch) state.pet = pet;
-  } catch (error) {
-    if (epoch === state.epoch) showMessage("adoption-feedback", explain(error));
-  } finally {
-    if (epoch === state.epoch) {
-      state.busy = false;
-      if (state.pet) renderPet();
-      else validateForm();
-    }
+    const { error } = await cloud.auth.signInWithOAuth({
+      provider: "custom:telegram",
+      options: { redirectTo: new URL(".", location.href).href, scopes: "openid profile" },
+    });
+    if (error) throw error;
+  } catch {
+    button.disabled = false;
+    showMessage("intro-feedback", "Не удалось войти через Telegram. Попробуй ещё раз.");
   }
 }
 
@@ -748,9 +740,8 @@ input.addEventListener("input", () => {
   validateForm();
 });
 el("adoption-form").addEventListener("submit", adopt);
-el("link-legacy").addEventListener("click", linkLegacySave);
 el("enter-demo").addEventListener("click", () => start("demo"));
-el("enter").addEventListener("click", () => start("telegram"));
+el("enter").addEventListener("click", enterGame);
 el("leave").addEventListener("click", leave);
 el("leave-error").addEventListener("click", leave);
 el("retry").addEventListener("click", () => refresh(true));
@@ -784,6 +775,9 @@ if (cloud && !insideTelegram) {
       if (state.identity !== identity) setTimeout(() => start("cloud", identity), 0);
     } else if (event === "INITIAL_SESSION" || event === "SIGNED_OUT") {
       reset();
+      if (event === "INITIAL_SESSION" && returningFromLogin) {
+        showMessage("intro-feedback", "Вход через Telegram не завершился. Попробуй ещё раз.");
+      }
     }
   });
 }
@@ -857,7 +851,6 @@ if (cloud && !insideTelegram) {
           <p class="hint" id="name-help">От 1 до 32 символов.</p>
         </div>
         <button class="button primary" id="adopt" type="submit" disabled>Поселить Джасурчика</button>
-        <button class="button secondary" id="link-legacy" type="button" hidden>Перенести прежнее сохранение</button>
         <p class="feedback warning" id="adoption-feedback" role="status" hidden></p>
       </form>
     </section>
