@@ -41,7 +41,7 @@ body { min-width: 280px; margin: 0; }
 button, input { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
-button:focus-visible, input:focus-visible, #enter-browser:focus-visible {
+button:focus-visible, input:focus-visible, #open-telegram:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
 }
@@ -162,7 +162,7 @@ strong { font-weight: 550; }
   text-align: center;
 }
 .button.primary { background: var(--primary); color: var(--on-primary); }
-#enter-browser { text-decoration: none; }
+#open-telegram { text-decoration: none; }
 .button.secondary { background: transparent; border-color: var(--border); }
 .button:disabled, .button.primary:disabled { color: var(--muted); background: #2a382f; }
 .button:hover:not(:disabled), .tool:hover:not(:disabled), .tabs button:hover { filter: brightness(1.12); }
@@ -282,16 +282,9 @@ const actions = [...document.querySelectorAll("[data-action]")];
 const navButtons = [...document.querySelectorAll(".tabs [data-route]")];
 const input = el("pet-name");
 const markerKey = "jasurchik.demo.active";
-const browserLoginParam = "telegram-login";
-const entryUrl = new URL(location.href);
-const browserLoginRequested = entryUrl.searchParams.get(browserLoginParam) === "desktop";
-if (browserLoginRequested) {
-  entryUrl.searchParams.delete(browserLoginParam);
-  history.replaceState(history.state, "", entryUrl);
-  sessionStorage.removeItem(markerKey);
-}
 const telegramLaunch = new URLSearchParams(location.hash.slice(1));
-const desktopTelegramPlatforms = new Set(["tdesktop", "macos", "unigram", "web", "weba", "webk"]);
+const telegramInitData = () => window.Telegram?.WebApp?.initData || telegramLaunch.get("tgWebAppData");
+const insideTelegram = Boolean(telegramLaunch.has("tgWebAppVersion") || telegramInitData());
 const formatClock = new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit" });
 const cfg = window.petConfig;
 const cloud = cfg?.url?.startsWith("https://") && cfg.publishableKey?.startsWith("sb_publishable_")
@@ -308,7 +301,9 @@ const message = {
   rested: "Джасурчик уже выспался.",
   stale: "Данные изменились. Прогресс обновлён.",
   bad_species: "Не удалось поселить Джасурчика. Проверь, что база настроена по инструкции.",
-  choose_first: "Сначала посели Джасурчика."
+  choose_first: "Сначала посели Джасурчика.",
+  telegram_auth_invalid: "Открой игру кнопкой «Джасурчик» в чате бота.",
+  telegram_auth_expired: "Сессия истекла. Закрой игру и открой её снова из чата бота."
 };
 
 function explain(error) {
@@ -332,8 +327,26 @@ async function rpc(args) {
   return data;
 }
 
+async function telegramGame(action, args = {}) {
+  const initData = telegramInitData();
+  if (!initData) throw new Error("telegram_auth_invalid");
+  const response = await fetch(new URL("/functions/v1/telegram-game", cfg.url), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: cfg.publishableKey },
+    body: JSON.stringify({ initData, action, ...args }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error);
+  return result.pet;
+}
+
 const stores = {
   demo,
+  telegram: {
+    open: () => telegramGame("open"),
+    adopt: name => telegramGame("adopt", { name }),
+    move: (action, rev) => telegramGame(action, { rev, requestId: crypto.randomUUID() }),
+  },
   cloud: {
     open: () => rpc({ p_action: "open" }),
     adopt: name => rpc({ p_action: "adopt", p_species: speciesId, p_name: name }),
@@ -541,22 +554,15 @@ function validateForm() {
 }
 
 function configureIntro() {
-  const webApp = window.Telegram?.WebApp;
-  const platform = telegramLaunch.get("tgWebAppPlatform") || webApp?.platform;
-  const isMiniApp = telegramLaunch.has("tgWebAppVersion") || Boolean(webApp?.initData);
-  const useBrowser = Boolean(cloud && !browserLoginRequested && isMiniApp && desktopTelegramPlatforms.has(platform));
-  const browserLink = el("enter-browser");
-  browserLink.hidden = !useBrowser;
-  el("enter").hidden = !cloud || useBrowser;
+  const canEnter = Boolean(cloud && insideTelegram && telegramInitData());
+  el("enter").hidden = !canEnter;
+  el("open-telegram").hidden = !cloud || canEnter;
   el("enter-demo").classList.toggle("primary", !cloud);
   el("enter-demo").classList.toggle("secondary", !!cloud);
-  if (useBrowser) {
-    const url = new URL(location.pathname, location.origin);
-    url.searchParams.set(browserLoginParam, "desktop");
-    browserLink.href = url.href;
-    el("intro-note").textContent = "Вход и игра продолжатся в обычном браузере.";
-  } else if (cloud) {
-    el("intro-note").textContent = "Прогресс привязан к аккаунту Telegram. Демо сохраняется в этом браузере.";
+  if (cloud) {
+    el("intro-note").textContent = canEnter
+      ? "Прогресс сохраняется в твоём аккаунте Telegram."
+      : "В чате бота нажми «Джасурчик», чтобы играть с сохранением прогресса.";
   }
 }
 
@@ -588,9 +594,13 @@ async function refresh(opening = false) {
       state.reaction = null;
     }
     if (!pet) showPage("adoption");
-  } catch {
+  } catch (error) {
     if (epoch !== state.epoch) return;
-    if (!previous) {
+    if (error?.message === "telegram_auth_invalid" || error?.message === "telegram_auth_expired") {
+      state.pet = null;
+      el("problem-message").textContent = explain(error);
+      showPage("problem");
+    } else if (!previous) {
       el("problem-message").textContent = "Проверь подключение и попробуй ещё раз.";
       showPage("problem");
     } else {
@@ -704,32 +714,7 @@ input.addEventListener("input", () => {
 });
 el("adoption-form").addEventListener("submit", adopt);
 el("enter-demo").addEventListener("click", () => start("demo"));
-async function signInWithTelegram() {
-  const button = el("enter");
-  if (!cloud || button.disabled) return;
-  button.disabled = true;
-  try {
-    const { error } = await cloud.auth.signInWithOAuth({
-      provider: "custom:telegram", options: { redirectTo: location.origin + location.pathname }
-    });
-    if (error) throw error;
-  } catch {
-    showMessage("intro-feedback", "Не удалось начать вход через Telegram. Попробуй ещё раз.");
-  } finally {
-    button.disabled = false;
-  }
-}
-el("enter").addEventListener("click", signInWithTelegram);
-el("enter-browser").addEventListener("click", event => {
-  const webApp = window.Telegram?.WebApp;
-  if (typeof webApp?.openLink !== "function") return;
-  try {
-    webApp.openLink(event.currentTarget.href);
-    event.preventDefault();
-  } catch {
-    // Let the link open normally if Telegram cannot handle it.
-  }
-});
+el("enter").addEventListener("click", () => start("telegram"));
 el("leave").addEventListener("click", leave);
 el("leave-error").addEventListener("click", leave);
 el("retry").addEventListener("click", () => refresh(true));
@@ -752,9 +737,10 @@ setInterval(() => {
 
 configureIntro();
 if (sessionStorage.getItem(markerKey) === "1") start("demo");
-else if (!cloud) showPage("intro");
+else if (cloud && insideTelegram && telegramInitData()) start("telegram");
+else if (!cloud || insideTelegram) showPage("intro");
 
-if (cloud) {
+if (cloud && !insideTelegram) {
   cloud.auth.onAuthStateChange((event, session) => {
     if (state.mode === "demo") return;
     const identity = session?.user?.id;
@@ -762,9 +748,6 @@ if (cloud) {
       if (state.identity !== identity) setTimeout(() => start("cloud", identity), 0);
     } else if (event === "INITIAL_SESSION" || event === "SIGNED_OUT") {
       reset();
-      if (event === "INITIAL_SESSION" && browserLoginRequested) {
-        setTimeout(() => { if (!state.mode) void signInWithTelegram(); }, 0);
-      }
     }
   });
 }
@@ -793,8 +776,8 @@ if (cloud) {
       <button type="button" class="button primary" id="enter" hidden>
         <svg class="icon" aria-hidden="true"><use href="#icon-telegram"/></svg>Войти через Telegram
       </button>
-      <a class="button primary" id="enter-browser" target="_blank" rel="noopener noreferrer" hidden>
-        <svg class="icon" aria-hidden="true"><use href="#icon-telegram"/></svg>Войти в браузере
+      <a class="button primary" id="open-telegram" href="https://t.me/TamagotchiLoginBot" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#icon-telegram"/></svg>Открыть в Telegram
       </a>
       <button type="button" class="button primary" id="enter-demo">Начать демо</button>
       <p class="footnote" id="intro-note">В демо прогресс сохраняется в этом браузере.</p>
