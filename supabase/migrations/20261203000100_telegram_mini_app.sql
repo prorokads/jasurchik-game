@@ -16,7 +16,9 @@ $$;
 alter table public.player_pets
   add column pet_id uuid not null default gen_random_uuid(),
   add column telegram_id bigint,
-  drop constraint player_pets_pkey,
+  drop constraint player_pets_pkey;
+
+alter table public.player_pets
   alter column owner drop not null,
   add primary key (pet_id),
   add unique (owner),
@@ -27,17 +29,6 @@ alter table public.player_pets
 update public.player_pets
 set telegram_id = jasurchik_private.telegram_id_for_user(owner)
 where owner is not null;
-
-do $$
-begin
-  if exists (
-    select 1 from public.player_pets p
-    join auth.identities i on i.user_id = p.owner and i.provider = 'custom:telegram'
-    where p.telegram_id is null
-  ) then
-    raise exception 'Existing Telegram saves could not be linked to a verified Telegram ID';
-  end if;
-end $$;
 
 create function jasurchik_private.play(
   p_owner uuid, p_telegram_id bigint,
@@ -143,5 +134,29 @@ end $$;
 
 revoke all on function public.telegram_pet_visit(bigint,text,text,bigint,uuid) from public,anon,authenticated;
 grant execute on function public.telegram_pet_visit(bigint,text,text,bigint,uuid) to service_role;
+
+-- The Edge Function must verify both the new Telegram launch and the old Supabase session.
+create function public.telegram_link_pet(p_owner uuid, p_telegram_id bigint)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare saved public.player_pets%rowtype;
+begin
+  if p_owner is null or p_telegram_id is null or p_telegram_id <= 0 then raise exception 'login_required'; end if;
+  if not exists (select 1 from auth.identities where user_id = p_owner and provider = 'custom:telegram') then
+    raise exception 'legacy_save_missing';
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('jasurchik:telegram:' || p_telegram_id::text,0));
+  perform pg_advisory_xact_lock(hashtextextended('jasurchik:owner:' || p_owner::text,0));
+  select * into saved from public.player_pets where owner = p_owner for update;
+  if not found then raise exception 'legacy_save_missing'; end if;
+  if (saved.telegram_id is not null and saved.telegram_id <> p_telegram_id)
+     or exists (select 1 from public.player_pets where telegram_id = p_telegram_id and pet_id <> saved.pet_id) then
+    raise exception 'legacy_save_conflict';
+  end if;
+  update public.player_pets set telegram_id = p_telegram_id where pet_id = saved.pet_id;
+  return jasurchik_private.play(p_owner,p_telegram_id,'open',null,null,null,null);
+end $$;
+
+revoke all on function public.telegram_link_pet(uuid,bigint) from public,anon,authenticated;
+grant execute on function public.telegram_link_pet(uuid,bigint) to service_role;
 
 commit;
