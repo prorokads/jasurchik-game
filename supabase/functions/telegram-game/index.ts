@@ -2,8 +2,8 @@ const siteOrigin = "https://prorokads.github.io";
 const botId = "9181038422";
 const publicKeyHex = "e7bf03a2fa4602af4580703d88dda5bb59f32ed8b02a56c187fe7d34caed242d";
 const maxAgeSeconds = 60 * 60;
-const allowedActions = new Set(["open", "adopt", "feed", "play", "sleep", "trick"]);
-const gameErrors = new Set(["bad_name", "full", "tired", "asleep", "locked", "rested", "stale", "bad_species", "choose_first"]);
+const allowedActions = new Set(["open", "adopt", "feed", "play", "sleep", "trick", "link"]);
+const gameErrors = new Set(["bad_name", "full", "tired", "asleep", "locked", "rested", "stale", "bad_species", "choose_first", "legacy_save_missing", "legacy_save_conflict"]);
 const encoder = new TextEncoder();
 const cors = {
   "Access-Control-Allow-Origin": siteOrigin,
@@ -89,16 +89,32 @@ export async function handleRequest(request: Request) {
   if (!url || !serviceKey) return json({ error: "backend_unavailable" }, 503);
 
   try {
-    const response = await fetch(`${url}/rest/v1/rpc/telegram_pet_visit`, {
+    let rpc = "telegram_pet_visit";
+    let parameters: Record<string, unknown> = {
+      p_telegram_id: telegramId,
+      p_action: payload.action,
+      p_name: typeof payload.name === "string" ? payload.name : null,
+      p_rev: Number.isSafeInteger(payload.rev) ? payload.rev : null,
+      p_request: typeof payload.requestId === "string" ? payload.requestId : null,
+    };
+    if (payload.action === "link") {
+      const token = payload.legacyAccessToken;
+      if (typeof token !== "string" || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) {
+        return json({ error: "legacy_session_required" }, 401);
+      }
+      const legacy = await fetch(`${url}/auth/v1/user`, {
+        headers: { apikey: serviceKey, authorization: `Bearer ${token}` },
+      });
+      if (!legacy.ok) return json({ error: "legacy_session_required" }, 401);
+      const { id } = await legacy.json();
+      if (typeof id !== "string") return json({ error: "legacy_session_required" }, 401);
+      rpc = "telegram_link_pet";
+      parameters = { p_telegram_id: telegramId, p_owner: id };
+    }
+    const response = await fetch(`${url}/rest/v1/rpc/${rpc}`, {
       method: "POST",
       headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        p_telegram_id: telegramId,
-        p_action: payload.action,
-        p_name: typeof payload.name === "string" ? payload.name : null,
-        p_rev: Number.isSafeInteger(payload.rev) ? payload.rev : null,
-        p_request: typeof payload.requestId === "string" ? payload.requestId : null,
-      }),
+      body: JSON.stringify(parameters),
     });
     const result = await response.json();
     if (response.ok) return json({ pet: result });
